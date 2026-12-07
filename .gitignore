@@ -1,0 +1,5 @@
+﻿*.npy
+*.csv
+__pycache__/
+.idea/
+*.pyc
