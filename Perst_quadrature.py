@@ -1,20 +1,3 @@
-"""Perst_quadrature.py — квадратурная обработка сигналов волоконного интерферометра.
-
-Каналы считаются параллельно в ThreadPoolExecutor (по потоку на канал);
-внутри потоков только numpy/scipy, поэтому потоки безопасны.
-Из Perst_quadrature_parallel.py перенесены:
-  * параллельный расчёт 4 каналов (run_channel / compute_channels);
-  * графики строятся по прореженным данным (dec, PLOT_POINTS), расчёты — по полным;
-  * каждая фигура сохраняется сразу и закрывается (finish) — экономия памяти;
-  * спектры (spectr) дополняются нулями до next_fast_len — быстрый FFT;
-  * исходные массивы каналов освобождаются до построения графиков.
-
-Запуск: python Perst_quadrature.py
-Необязательные переменные окружения:
-  PERST_WORKERS  — число потоков (по умолчанию min(4, cpu_count));
-  PERST_SAVE_DIR — папка для PNG (без диалога).
-"""
-
 import gc
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,9 +27,8 @@ win_len = 1e-3
 lowcut_2 = 99.9e6 #Для зелёного
 highcut_2 = 100.1e6 #Для зелёного
 
-PLOT_POINTS = 100_000        # точек на кривой после прореживания (только для отрисовки)
+PLOT_POINTS = 100_000        # Кол-во точек для отрисовки
 
-# Расчёт каналов: поток на канал, но не больше числа логических ядер.
 MAX_WORKERS = int(os.environ.get("PERST_WORKERS", min(4, os.cpu_count() or 1)))
 
 class Reading:
@@ -259,9 +241,6 @@ def naklon(point1, point2, data, time):
     return graph, time[point1:point2]
                     
 def spectr(amp, time):
-    # Длина после обрезки ~15.9 млн = 3 * 5 300 003 — «плохая» для FFT: scipy.fft
-    # (DUCC) тратит на неё ~2.6 с вместо ~0.4 с. Дополняем нулями до next_fast_len;
-    # на нормированном спектре в диапазоне до 3200 Гц это визуально не видно.
     n = next_fast_len(len(amp))
     fft_amp = rfft(amp, n=n)
     fft_freq = rfftfreq(n, 1/sample_rait)
@@ -276,11 +255,6 @@ def load_column(npy_path, column):
     return np.ascontiguousarray(arr[:, column])
 
 def run_channel(sig, lowcut, highcut):
-    """Полный расчёт одного канала: фильтры -> квадратуры -> фаза.
-
-    Вызывается из пула потоков, поэтому внутри только numpy/scipy:
-    никаких plt/tkinter/глобальных кэшей.
-    """
     iy, ix = sig.process_signal(lowcut, highcut, sample_rait)
     phase = sig.unphase(iy, ix, len_wave=2*np.pi, aver_neded=False,
                         k=sample_rait, prohod=1)
@@ -324,7 +298,7 @@ if 0:
     reader_3.merge_to_single_npy()
     reader_4.merge_to_single_npy()
 
-time = load_column(f'C2{i}.npy', 0) #ось времени (как и в исходнике — из последнего файла)
+time = load_column(f'C2{i}.npy', 0) #ось времени
 c1_ik = load_column(f'C3{i}.npy', 1) #диагност ИК
 c2_ik = load_column(f'C4{i}.npy', 1) #кор ИК
 c1_zel = load_column(f'C1{i}.npy', 1) #диагност ЗЕЛ
@@ -357,8 +331,6 @@ result_zel_2 = result_zel_2[:min_len]
 result_ik_1 = result_ik_1[:min_len]
 result_ik_2 = result_ik_2[:min_len]
 
-# Исходные данные каналов, объекты Signal и словарь результатов больше не нужны:
-# освобождаем ~0.3-0.5 ГБ перед построением графиков.
 del signal_zel_1, signal_zel_2, signal_ik_1, signal_ik_2
 del c1_ik, c2_ik, c1_zel, c2_zel, results
 gc.collect()
@@ -385,17 +357,10 @@ SAVE_ENABLED = True                       # False = вообще не сохра
 SAVE_DPI = 150
 
 def dec(x, y, max_points=PLOT_POINTS):
-    """Прореживание ТОЛЬКО для отрисовки.
-
-    15.9 млн точек на PNG шириной ~1800 px неразличимы и стоят ~8 секунд
-    на фигуру, поэтому на график оставляем max_points точек. Спектры и все
-    расчёты при этом делаются по полным данным.
-    """
     step = max(1, len(x) // max_points)
     return np.asarray(x)[::step], np.asarray(y)[::step]
 
 def finish(fig, name):
-    """Сохранить фигуру сразу и закрыть: не копим 16 фигур по 15.9 млн точек."""
     if SAVE_ENABLED:
         path = SAVE_DIR / name
         fig.savefig(path, dpi=SAVE_DPI, bbox_inches="tight")
