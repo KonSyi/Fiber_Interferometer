@@ -1,15 +1,37 @@
+"""Perst_quadrature.py — квадратурная обработка сигналов волоконного интерферометра.
+
+Каналы считаются параллельно в ThreadPoolExecutor (по потоку на канал);
+внутри потоков только numpy/scipy, поэтому потоки безопасны.
+Из Perst_quadrature_parallel.py перенесены:
+  * параллельный расчёт 4 каналов (run_channel / compute_channels);
+  * графики строятся по прореженным данным (dec, PLOT_POINTS), расчёты — по полным;
+  * каждая фигура сохраняется сразу и закрывается (finish) — экономия памяти;
+  * спектры (spectr) дополняются нулями до next_fast_len — быстрый FFT;
+  * исходные массивы каналов освобождаются до построения графиков.
+
+Запуск: python Perst_quadrature.py
+Необязательные переменные окружения:
+  PERST_WORKERS  — число потоков (по умолчанию min(4, cpu_count));
+  PERST_SAVE_DIR — папка для PNG (без диалога).
+"""
+
+import gc
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from time import perf_counter
+
 import numpy as np
 import pandas as pd
-import gc
 import matplotlib
+
 SHOW_FIGURES = False                 # True — открыть окна в конце, False — только сохранить
 matplotlib.use("TkAgg" if SHOW_FIGURES else "Agg")
 import matplotlib.pyplot as plt
 from scipy.signal import hilbert
-from scipy.signal import butter, filtfilt, sosfiltfilt
+from scipy.signal import butter, sosfiltfilt
 from scipy import constants as const
-from scipy.fft import rfft, rfftfreq
-from pathlib import Path
+from scipy.fft import next_fast_len, rfft, rfftfreq
 
 wavelength_ik = 1550.12e-9
 wavelength_zel = 532.00e-9
@@ -21,6 +43,11 @@ generator_freq_2 = 100e6 #Для зелёного
 win_len = 1e-3
 lowcut_2 = 99.9e6 #Для зелёного
 highcut_2 = 100.1e6 #Для зелёного
+
+PLOT_POINTS = 100_000        # точек на кривой после прореживания (только для отрисовки)
+
+# Расчёт каналов: поток на канал, но не больше числа логических ядер.
+MAX_WORKERS = int(os.environ.get("PERST_WORKERS", min(4, os.cpu_count() or 1)))
 
 class Reading:
     def __init__(self, files_for_read, skiprows=0, usecols=None, filename='merged.npy'):
@@ -232,12 +259,49 @@ def naklon(point1, point2, data, time):
     return graph, time[point1:point2]
                     
 def spectr(amp, time):
-    fft_amp = rfft(amp)
-    fft_freq = rfftfreq(len(time), 1/sample_rait)
+    # Длина после обрезки ~15.9 млн = 3 * 5 300 003 — «плохая» для FFT: scipy.fft
+    # (DUCC) тратит на неё ~2.6 с вместо ~0.4 с. Дополняем нулями до next_fast_len;
+    # на нормированном спектре в диапазоне до 3200 Гц это визуально не видно.
+    n = next_fast_len(len(amp))
+    fft_amp = rfft(amp, n=n)
+    fft_freq = rfftfreq(n, 1/sample_rait)
     mask = (fft_freq > 0) & (fft_freq < 3200)
     fft_amp = fft_amp[mask]
     fft_freq = fft_freq[mask]
     return abs(fft_amp)/max(abs(fft_amp)), fft_freq
+
+def load_column(npy_path, column):
+    """Достать одну колонку из .npy (файл ~122 МБ: 2 колонки float32) без лишних копий."""
+    arr = np.load(npy_path, mmap_mode="r")
+    return np.ascontiguousarray(arr[:, column])
+
+def run_channel(sig, lowcut, highcut):
+    """Полный расчёт одного канала: фильтры -> квадратуры -> фаза.
+
+    Вызывается из пула потоков, поэтому внутри только numpy/scipy:
+    никаких plt/tkinter/глобальных кэшей.
+    """
+    iy, ix = sig.process_signal(lowcut, highcut, sample_rait)
+    phase = sig.unphase(iy, ix, len_wave=2*np.pi, aver_neded=False,
+                        k=sample_rait, prohod=1)
+    return phase[int(5e4): -int(5e4)]
+
+def compute_channels(specs, max_workers=MAX_WORKERS):
+    """specs: [(имя, Signal, lowcut, highcut), ...] — расчёт каналов в потоках."""
+    max_workers = max(1, min(max_workers, len(specs)))
+    t0 = perf_counter()
+    with ThreadPoolExecutor(max_workers=max_workers,
+                            thread_name_prefix="channel") as pool:
+        futures = {pool.submit(run_channel, sig, lo, hi): name
+                   for name, sig, lo, hi in specs}
+        results = {}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            results[name] = fut.result()
+            print(f"  канал готов: {name:<14} {perf_counter() - t0:5.1f} с")
+    print(f"Расчёт {len(results)} каналов в {max_workers} потоках: "
+          f"{perf_counter() - t0:.1f} с")
+    return results
 
 i = '_3_12_sborka_1_00000'
 
@@ -260,27 +324,28 @@ if 0:
     reader_3.merge_to_single_npy()
     reader_4.merge_to_single_npy()
 
-time, c1_ik = Reading.read_npy(f'C3{i}.npy', usecols=[0,1]) #диагност ИК
-time, c2_ik = Reading.read_npy(f'C4{i}.npy', usecols=[0,1]) #кор ИК
-time, c1_zel = Reading.read_npy(f'C1{i}.npy', usecols=[0,1]) #диагност ЗЕЛ
-time, c2_zel = Reading.read_npy(f'C2{i}.npy', usecols=[0,1]) #кор ЗЕЛ
+time = load_column(f'C2{i}.npy', 0) #ось времени (как и в исходнике — из последнего файла)
+c1_ik = load_column(f'C3{i}.npy', 1) #диагност ИК
+c2_ik = load_column(f'C4{i}.npy', 1) #кор ИК
+c1_zel = load_column(f'C1{i}.npy', 1) #диагност ЗЕЛ
+c2_zel = load_column(f'C2{i}.npy', 1) #кор ЗЕЛ
 
 signal_zel_1 = Signal(data = c1_zel, time=time, generator_freq=generator_freq_2) #диагност ЗЕЛ
 signal_zel_2 = Signal(data = c2_zel, time=time, generator_freq=generator_freq_2) #кор ЗЕЛ
 signal_ik_1 = Signal(data = c1_ik, time=time, generator_freq=generator_freq) #диагност ИК
 signal_ik_2 = Signal(data = c2_ik, time=time, generator_freq=generator_freq) #кор ИК
 
-filt_qwadrature_Iy, filt_qwadrature_Ix = signal_zel_1.process_signal(lowcut=lowcut_2, highcut=highcut_2, sample_rait=sample_rait)
-result_zel_1 = signal_zel_1.unphase(filt_qwadrature_Iy, filt_qwadrature_Ix, len_wave=2*np.pi, aver_neded=False, k=sample_rait, prohod=1)[int(5e4): -int(5e4)]
-
-filt_qwadrature_Iy, filt_qwadrature_Ix = signal_zel_2.process_signal(lowcut=lowcut_2, highcut=highcut_2, sample_rait=sample_rait)
-result_zel_2 = signal_zel_2.unphase(filt_qwadrature_Iy, filt_qwadrature_Ix, len_wave=2*np.pi, aver_neded=False, k=sample_rait, prohod=1)[int(5e4): -int(5e4)]
-
-filt_qwadrature_Iy, filt_qwadrature_Ix = signal_ik_2.process_signal(lowcut=lowcut, highcut=highcut, sample_rait=sample_rait)
-result_ik_2 = signal_ik_2.unphase(filt_qwadrature_Iy, filt_qwadrature_Ix, len_wave=2*np.pi, aver_neded=False, k=sample_rait, prohod=1)[int(5e4): -int(5e4)]
-
-filt_qwadrature_Iy, filt_qwadrature_Ix = signal_ik_1.process_signal(lowcut=lowcut, highcut=highcut, sample_rait=sample_rait)
-result_ik_1 = signal_ik_1.unphase(filt_qwadrature_Iy, filt_qwadrature_Ix, len_wave=2*np.pi, aver_neded=False, k=sample_rait, prohod=1)[int(5e4): -int(5e4)]
+# ---------- Расчёт каналов в потоках ----------
+results = compute_channels([
+    ("ЗЕЛ диагност", signal_zel_1, lowcut_2, highcut_2),
+    ("ЗЕЛ короткий", signal_zel_2, lowcut_2, highcut_2),
+    ("ИК короткий", signal_ik_2, lowcut, highcut),
+    ("ИК диагност", signal_ik_1, lowcut, highcut),
+])
+result_zel_1 = results["ЗЕЛ диагност"]
+result_zel_2 = results["ЗЕЛ короткий"]
+result_ik_1 = results["ИК диагност"]
+result_ik_2 = results["ИК короткий"]
 
 time = time[int(5e4): -int(5e4)]
 
@@ -292,106 +357,128 @@ result_zel_2 = result_zel_2[:min_len]
 result_ik_1 = result_ik_1[:min_len]
 result_ik_2 = result_ik_2[:min_len]
 
+# Исходные данные каналов, объекты Signal и словарь результатов больше не нужны:
+# освобождаем ~0.3-0.5 ГБ перед построением графиков.
+del signal_zel_1, signal_zel_2, signal_ik_1, signal_ik_2
+del c1_ik, c2_ik, c1_zel, c2_zel, results
+gc.collect()
+
 new_y, new_x = naklon(0, -1, result_ik_1, time)
 new_y1, new_x1 = naklon(0, -1, result_zel_1, time)
 
-from tkinter import Tk, filedialog
-_r = Tk(); _r.withdraw()
-SAVE_DIR = Path(filedialog.askdirectory(title="Выберите папку для сохранения"))
-_r.destroy()
+def choose_save_dir():
+    """Папка для PNG: PERST_SAVE_DIR из окружения или диалог выбора (Tkinter)."""
+    env_dir = os.environ.get("PERST_SAVE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    from tkinter import Tk, filedialog
+    root = Tk()
+    root.withdraw()
+    selected = filedialog.askdirectory(title="Выберите папку для сохранения")
+    root.destroy()
+    return Path(selected) if selected else Path(__file__).resolve().parent
 
+SAVE_DIR = choose_save_dir()
 SAVE_DIR.mkdir(parents=True, exist_ok=True)
-
-# Список (figure, имя_файла) — заполняется автоматически
-_figures = []
-
-def new_fig(filename: str, **kwargs):
-    """Создаёт фигуру и запоминает её имя файла для сохранения."""
-    fig = plt.figure(**kwargs)
-    _figures.append((fig, filename))
-    return fig
 
 SAVE_ENABLED = True                       # False = вообще не сохранять
 SAVE_DPI = 150
 
-def save_all(close=True):
-    if not SAVE_ENABLED:
-        return
-    for fig, name in _figures:
+def dec(x, y, max_points=PLOT_POINTS):
+    """Прореживание ТОЛЬКО для отрисовки.
+
+    15.9 млн точек на PNG шириной ~1800 px неразличимы и стоят ~8 секунд
+    на фигуру, поэтому на график оставляем max_points точек. Спектры и все
+    расчёты при этом делаются по полным данным.
+    """
+    step = max(1, len(x) // max_points)
+    return np.asarray(x)[::step], np.asarray(y)[::step]
+
+def finish(fig, name):
+    """Сохранить фигуру сразу и закрыть: не копим 16 фигур по 15.9 млн точек."""
+    if SAVE_ENABLED:
         path = SAVE_DIR / name
         fig.savefig(path, dpi=SAVE_DPI, bbox_inches="tight")
         print(f"Сохранено: {path}")
-        if close:
-            plt.close(fig)
+    if not SHOW_FIGURES:
+        plt.close(fig)
 
 # ---------- ИК диагност ----------
-new_fig("01_linear_density_ik_diagnost.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ИК диагност")
-plt.plot(new_x, 1.8e14 * (new_y - new_y[0]) / wavelength_ik,
+plt.plot(*dec(new_x, 1.8e14 * (new_y - new_y[0]) / wavelength_ik),
          label='ИК диагност', color='red')
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2"); plt.legend()
+finish(fig, "01_linear_density_ik_diagnost.png")
 
 fft_amp_1, fftfreq_1 = spectr(1.8e14 * (new_y - new_y[0]) / wavelength_ik, new_x)
 
-new_fig("02_spectrum_ik_diagnost.png")
+fig = plt.figure()
 plt.title("Спектр ИК диагност")
 plt.plot(fftfreq_1, fft_amp_1, label='ИК диагност спектр', color='blue')
 plt.xlabel('Частота, Гц'); plt.grid()
 plt.ylabel("Нормированная амплитуда"); plt.legend()
+finish(fig, "02_spectrum_ik_diagnost.png")
 
 # ---------- ЗЕЛ диагност ----------
-new_fig("03_linear_density_zel_diagnost.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ЗЕЛ диагност")
-plt.plot(new_x1, 1.8e14 * (new_y1 - new_y1[0]) / wavelength_zel,
+plt.plot(*dec(new_x1, 1.8e14 * (new_y1 - new_y1[0]) / wavelength_zel),
          label='ЗЕЛ диагност', color='green')
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2"); plt.legend()
+finish(fig, "03_linear_density_zel_diagnost.png")
 
 fft_amp_2, fftfreq_2 = spectr(1.8e14 * (new_y1 - new_y1[0]) / wavelength_zel, new_x1)
 
-new_fig("04_spectrum_zel_diagnost.png")
+fig = plt.figure()
 plt.title("Спектр ЗЕЛ диагност")
 plt.plot(fftfreq_2, fft_amp_2, label='ЗЕЛ диагност спектр', color='blue')
 plt.xlabel('Частота, Гц'); plt.grid()
 plt.ylabel("Нормированная амплитуда"); plt.legend()
+finish(fig, "04_spectrum_zel_diagnost.png")
 
 # ---------- ИК короткий ----------
 new_y_2, new_x_2 = naklon(0, -1, result_ik_2, time)
 new_y3, new_x3    = naklon(0, -1, result_zel_2, time)
 
-new_fig("05_linear_density_ik_short.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ИК короткий")
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2")
-plt.plot(new_x_2, 1.8e14 * (new_y_2 - new_y_2[0]) / wavelength_ik,
+plt.plot(*dec(new_x_2, 1.8e14 * (new_y_2 - new_y_2[0]) / wavelength_ik),
          label='ИК короткий', color='red')
 plt.legend()
+finish(fig, "05_linear_density_ik_short.png")
 
 fft_amp_3, fftfreq_3 = spectr(1.8e14 * (new_y_2 - new_y_2[0]) / wavelength_ik, new_x_2)
 
-new_fig("06_spectrum_ik_short.png")
+fig = plt.figure()
 plt.title("Спектр ИК короткий")
 plt.plot(fftfreq_3, fft_amp_3, label='ИК кор спектр', color='blue')
 plt.xlabel('Частота, Гц'); plt.grid()
 plt.ylabel("Нормированная амплитуда"); plt.legend()
+finish(fig, "06_spectrum_ik_short.png")
 
 # ---------- ЗЕЛ короткий ----------
-new_fig("07_linear_density_zel_short.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ЗЕЛ короткий")
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2")
-plt.plot(new_x3, 1.8e14 * (new_y3 - new_y3[0]) / wavelength_zel,
+plt.plot(*dec(new_x3, 1.8e14 * (new_y3 - new_y3[0]) / wavelength_zel),
          label='ЗЕЛ короткий', color='green')
 plt.legend()
+finish(fig, "07_linear_density_zel_short.png")
 
 fft_amp_4, fftfreq_4 = spectr(1.8e14 * (new_y3 - new_y3[0]) / wavelength_zel, new_x3)
 
-new_fig("08_spectrum_zel_short.png")
+fig = plt.figure()
 plt.title("Спектр ЗЕЛ кор")
 plt.plot(fftfreq_4, fft_amp_4, label='ЗЕЛ кор спектр', color='blue')
 plt.xlabel('Частота, Гц'); plt.grid()
 plt.ylabel("Нормированная амплитуда"); plt.legend()
+finish(fig, "08_spectrum_zel_short.png")
 
 # ---------- Разность каналов (плотность) ----------
 density_ik  = 1.8e14 * (result_ik_1  - result_ik_2)  / wavelength_ik
@@ -400,29 +487,32 @@ density_zel = 1.8e14 * (result_zel_1 - result_zel_2) / wavelength_zel
 new_y1, new_x1 = naklon(0, -1, density_ik,  time)
 new_y2, new_x2 = naklon(0, -1, density_zel, time)
 
-new_fig("09_linear_density_zel_diff.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ЗЕЛ, как разность двух каналов")
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2")
-plt.plot(new_x2, new_y2 - new_y2[0], label='ЗЕЛ как разность', color='green')
+plt.plot(*dec(new_x2, new_y2 - new_y2[0]), label='ЗЕЛ как разность', color='green')
 plt.legend()
+finish(fig, "09_linear_density_zel_diff.png")
 
-new_fig("10_linear_density_ik_diff.png")
+fig = plt.figure()
 plt.title("Линейная плотность плазмы для ИК, как разность двух каналов")
 plt.xlabel('Время, с'); plt.grid()
 plt.ylabel("Электронная плоность плазмы, м^-2")
-plt.plot(new_x1, new_y1 - new_y1[0], label='ИК как разность', color='red')
+plt.plot(*dec(new_x1, new_y1 - new_y1[0]), label='ИК как разность', color='red')
 plt.legend()
+finish(fig, "10_linear_density_ik_diff.png")
 
 # ---------- Фаза всех каналов ----------
-new_fig("11_phase_all_channels.png", figsize=(12, 6))
+fig = plt.figure(figsize=(12, 6))
 plt.title('Фаза всех каналов')
 plt.xlabel('Время, с'); plt.ylabel("Фаза")
-plt.plot(time, result_zel_1, color='green',  label='ЗЕЛ диагност')
-plt.plot(time, result_zel_2, color='yellow', label='ЗЕЛ короткий')
-plt.plot(time, result_ik_1,  color='red',    label='ИК диагност')
-plt.plot(time, result_ik_2,  color='orange', label='ИК короткий')
+plt.plot(*dec(time, result_zel_1), color='green',  label='ЗЕЛ диагност')
+plt.plot(*dec(time, result_zel_2), color='yellow', label='ЗЕЛ короткий')
+plt.plot(*dec(time, result_ik_1),  color='red',    label='ИК диагност')
+plt.plot(*dec(time, result_ik_2),  color='orange', label='ИК короткий')
 plt.grid(); plt.legend()
+finish(fig, "11_phase_all_channels.png")
 
 # ---------- Итоговая плотность из разницы двух каналов ----------
 density = Signal.density(result_ik_1 - result_ik_2, wavelength_ik,
@@ -430,12 +520,13 @@ density = Signal.density(result_ik_1 - result_ik_2, wavelength_ik,
                          time, minus=True)
 new_y, new_x = naklon(0, -1, density, time)
 
-new_fig("12_density_from_diff.png", figsize=(12, 6))
-plt.plot(new_x, new_y - new_y[0], label='Плотность итоговая', color='black')
+fig = plt.figure(figsize=(12, 6))
+plt.plot(*dec(new_x, new_y - new_y[0]), label='Плотность итоговая', color='black')
 plt.grid()
 plt.title('Плотность от разницы двух каналов')
 plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
 plt.legend()
+finish(fig, "12_density_from_diff.png")
 
 # ---------- Плотность ЗЕЛ+ИК ----------
 density_1 = Signal.density(result_ik_1, wavelength_ik, result_zel_1, wavelength_zel, time, minus=True)  # Диагност
@@ -445,38 +536,42 @@ new_y,   new_x   = naklon(0, -1, density,   time)
 new_y_1, new_x_1 = naklon(0, -1, density_1, time)
 new_y_2, new_x_2 = naklon(0, -1, density_2, time)
 
-new_fig("13_density_zel_ik_diagnost.png", figsize=(12, 6))
-plt.plot(new_x_1, new_y_1 - new_y_1[0], label='Плотность ЗЕЛ+ИК диагност', color='black')
+fig = plt.figure(figsize=(12, 6))
+plt.plot(*dec(new_x_1, new_y_1 - new_y_1[0]),
+         label='Плотность ЗЕЛ+ИК диагност', color='black')
 plt.grid()
 plt.title('Плотность ЗЕЛ+ИК диагност')
 plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
 plt.legend()
+finish(fig, "13_density_zel_ik_diagnost.png")
 
 fft_amp_5, fftfreq_5 = spectr(new_y_1 - new_y_1[0], new_x_1)
 
-new_fig("14_spectrum_zel_ik_diagnost.png")
+fig = plt.figure()
 plt.title("Спектр ЗЕЛ+ИК диагност")
 # ВНИМАНИЕ: в исходнике были fftfreq_3 / fft_amp_3 — здесь исправлено на *_5
 plt.plot(fftfreq_5, fft_amp_5, label='ЗЕЛ+ИК диагност спектр', color='blue')
 plt.xlabel('Частота, Гц'); plt.grid()
 plt.ylabel("Нормированная амплитуда"); plt.legend()
+finish(fig, "14_spectrum_zel_ik_diagnost.png")
 
-new_fig("15_density_zel_ik_short.png", figsize=(12, 6))
-plt.plot(new_x_2, new_y_2 - new_y_2[0], label='Плотность ЗЕЛ+ИК короткий', color='brown')
+fig = plt.figure(figsize=(12, 6))
+plt.plot(*dec(new_x_2, new_y_2 - new_y_2[0]),
+         label='Плотность ЗЕЛ+ИК короткий', color='brown')
 plt.grid()
 plt.title('Плотность ЗЕЛ+ИК короткий')
 plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
 plt.legend()
+finish(fig, "15_density_zel_ik_short.png")
 
-new_fig("16_density_diff_two_channels.png", figsize=(12, 6))
-plt.plot(new_x, new_y - new_y[0], label='Разность плотностей двух каналов', color='brown')
+fig = plt.figure(figsize=(12, 6))
+plt.plot(*dec(new_x, new_y - new_y[0]),
+         label='Разность плотностей двух каналов', color='brown')
 plt.grid()
 plt.title('Разность плотностей двух каналов')
 plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
 plt.legend()
-
-# ---------- Сохраняем все PNG перед показом ----------
-save_all(close=not SHOW_FIGURES)
+finish(fig, "16_density_diff_two_channels.png")
 
 if SHOW_FIGURES:
     plt.show()
