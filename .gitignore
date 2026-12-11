@@ -1,5 +1,7 @@
-﻿*.npy
+*.npy
 *.csv
 __pycache__/
 .idea/
 *.pyc
+# сводные отчёты density_stats_report.py
+density_stats_by_day.png

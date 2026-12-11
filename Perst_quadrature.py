@@ -11,6 +11,10 @@
 что наборы не перезаписывают файлы друг друга. Рядом с PNG сохраняются точки
 спектров в .txt (частота, амплитуда).
 
+Частота дискретизации не задаётся константой: она определяется по оси времени из
+CSV (первый столбец, время в секундах). 0.5 ГГц — только резерв, если шаг по
+времени определить не удалось.
+
 Что перенесено из версии "для Тимофея" (G:\\Тимофею\\Perst_quadrature.py)
 и относится к отрисовке спектров:
   * spectr() возвращает амплитуду в дБ (10*lg|X|), диапазон до SPECTRUM_FMAX;
@@ -20,9 +24,10 @@
 
 Переменные окружения:
   PERST_DATA_DIR — папка с CSV (по умолчанию DEFAULT_DATA_DIR);
-  PERST_NPY_DIR  — где держать кэш .npy (по умолчанию папка этого скрипта);
+  PERST_NPY_DIR  — где держать кэш .npy (по умолчанию папка с CSV);
   PERST_SAVE_DIR — куда сохранять PNG/TXT (иначе один диалог выбора папки);
-  PERST_WORKERS  — число потоков расчёта (по умолчанию min(4, cpu_count));
+  PERST_WORKERS  — число потоков расчёта и слива CSV -> .npy
+                   (по умолчанию min(4, cpu_count));
   PERST_MERGE    — auto | on | off: когда пересобирать .npy из CSV
                    (auto — если .npy нет или он старее CSV; по умолчанию auto);
   PERST_DATASETS — подмножество наборов через запятую, например "sborka_1,sborka_2".
@@ -52,7 +57,8 @@ from scipy.fft import next_fast_len, rfft, rfftfreq
 
 wavelength_ik = 1550.12e-9
 wavelength_zel = 532.00e-9
-sample_rait = 0.5e9
+DEFAULT_SAMPLE_RATE = 0.5e9  # резерв; рабочее значение берётся из оси времени
+sample_rait = DEFAULT_SAMPLE_RATE
 lowcut = 39.9e6 #Для ИК
 highcut = 40.1e6 #Для ИК
 generator_freq = 40e6 #Для ИК
@@ -63,9 +69,9 @@ highcut_2 = 100.1e6 #Для зелёного
 
 # ---------- Где лежат исходники и куда пишем результаты ----------
 # Папка, все наборы которой обрабатываются (можно переопределить PERST_DATA_DIR).
-DEFAULT_DATA_DIR = r"F:\HARNESS\Data\04_12_2026"
-# Кэш CSV -> .npy: по умолчанию рядом со скриптом (можно переопределить PERST_NPY_DIR).
-DEFAULT_NPY_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_DIR = r"E:\ZIZIPHUS\Data\Raw\05_12_2026"
+# Кэш CSV -> .npy: по умолчанию кладём рядом с исходными CSV, в папку данных
+# (можно переопределить PERST_NPY_DIR).
 
 # ---------- Параметры обработки ----------
 TRIM = 50_000                # сколько отсчётов отрезать с каждого края (int(5e4))
@@ -342,6 +348,23 @@ def load_column(npy_path, column):
     return np.ascontiguousarray(arr[:, column])
 
 
+def detect_sample_rate(time):
+    """Частота дискретизации по оси времени из CSV: (N-1)/(t[N-1]-t[0]).
+
+    Средний шаг по краям записи, а не разность соседних отсчётов: время в кэше
+    хранится как float32, и на длинной записи (десятки млн отсчётов) соседние
+    метки различаются всего на пару единиц младшего разряда — diff дал бы шум.
+    None — если по оси времени шаг определить нельзя.
+    """
+    t = np.asarray(time)
+    if t.size < 2:
+        return None
+    dt = (float(t[-1]) - float(t[0])) / (t.size - 1)
+    if not np.isfinite(dt) or dt <= 0:
+        return None
+    return 1.0 / dt
+
+
 def run_channel(sig, lowcut, highcut, trim=TRIM):
     iy, ix = sig.process_signal(lowcut, highcut, sample_rait)
     phase = sig.unphase(iy, ix, len_wave=2*np.pi, aver_neded=False,
@@ -448,12 +471,16 @@ class Saver:
         self.enabled = enabled
         self.dpi = dpi
         self.count = 0
+        self.density_rows = []       # (файл PNG, параметры плотности)
         if self.enabled:
             self.dir.mkdir(parents=True, exist_ok=True)
 
     def finish(self, fig, name):
         """Сохранить фигуру и сразу закрыть: не копим 16 фигур в памяти."""
         if self.enabled:
+            stats = getattr(fig, "_density_stats", None)
+            if stats is not None:
+                self.density_rows.append((name, stats))
             path = self.dir / name
             fig.savefig(path, dpi=self.dpi, bbox_inches="tight")
             self.count += 1
@@ -471,6 +498,38 @@ class Saver:
                    header="frequency_Hz\tamplitude", comments="")
         self.count += 1
         print(f"  сохранено: {name} ({len(freqs)} точек)")
+
+    def write_density_stats(self, sample_rate, samples):
+        """Таблица параметров всех плотностей набора -> density_stats.txt.
+
+        Формат: пять строк шапки (последняя — названия колонок), далее по
+        строке на график. Колонки разделены табуляцией — файл читается и
+        глазами, и через np.loadtxt(..., delimiter='\\t', dtype=str,
+        encoding='utf-8-sig') : строки с '#' numpy пропускает как комментарии.
+        Кодировка UTF-8 с BOM, чтобы кириллица не портилась при открытии
+        в Excel.
+        """
+        if not (self.enabled and self.density_rows):
+            return None
+        path = self.dir / "density_stats.txt"
+        lines = [
+            "# Параметры плотности плазмы",
+            f"# набор: {self.dir.name}",
+            f"# sample_rait: {sample_rate:.6g} Гц",
+            f"# отсчётов (после TRIM): {samples}",
+            "# файл\tграфик\tразмах (max−min), м^-2\tСКО, м^-2\t"
+            "среднее, м^-2\tmax, м^-2\tmin, м^-2",
+        ]
+        for name, s in self.density_rows:
+            lines.append("\t".join([
+                name, s['label'],
+                f"{s['span']:.6e}", f"{s['std']:.6e}", f"{s['mean']:.6e}",
+                f"{s['max']:.6e}", f"{s['min']:.6e}",
+            ]))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        self.count += 1
+        print(f"  сохранено: {path.name} ({len(self.density_rows)} строк)")
+        return path
 
 
 def add_peak_freq(freqs, amps, exclude_dc=True, unit=SPECTRUM_UNIT):
@@ -513,6 +572,55 @@ def add_peak_freq(freqs, amps, exclude_dc=True, unit=SPECTRUM_UNIT):
     return f_peak, a_peak
 
 
+def add_density_stats(values, label, unit="м⁻²"):
+    """Параметры плотности на текущем графике: размах, СКО, среднее, max/min.
+
+    values — тот же массив, что нарисован на графике (не прореженный), поэтому
+    линии max/min совпадают с кривой. Добавляет подпись с параметрами, полосу
+    ±СКО и горизонтальные линии среднего, максимума и минимума.
+    """
+    v = np.asarray(values, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return None
+    mean = float(v.mean())
+    std = float(v.std())
+    vmin = float(v.min())
+    vmax = float(v.max())
+    span = vmax - vmin
+
+    ax = plt.gca()
+    # Полоса ±СКО под кривой, линии — над ней.
+    ax.axhspan(mean - std, mean + std, color='gray', alpha=0.2, label='± СКО')
+    ax.axhline(mean, color='blue', linestyle='--', linewidth=1.2, alpha=0.85,
+               label=f'Среднее: {mean:.3e} {unit}')
+    ax.axhline(vmax, color='black', linestyle=':', linewidth=1.1,
+               label=f'Max: {vmax:.3e}')
+    ax.axhline(vmin, color='green', linestyle=':', linewidth=1.1,
+               label=f'Min: {vmin:.3e}')
+    ax.text(0.02, 0.97,
+            f'Размах (max−min): {span:.3e} {unit}\n'
+            f'СКО: {std:.3e} {unit}\n'
+            f'Среднее: {mean:.3e} {unit}\n'
+            f'Max: {vmax:.3e}  Min: {vmin:.3e}',
+            transform=ax.transAxes, ha='left', va='top', fontsize=10,
+            bbox=dict(boxstyle='round', facecolor='white', alpha=0.85,
+                      edgecolor='0.6'))
+    print(f"[density] {label}: размах={span:.3e} {unit}, СКО={std:.3e} {unit}, "
+          f"среднее={mean:.3e} {unit}, max={vmax:.3e}, min={vmin:.3e}")
+    stats = {'label': label, 'span': span, 'std': std, 'mean': mean,
+             'max': vmax, 'min': vmin}
+    plt.gcf()._density_stats = stats       # Saver.finish() выгрузит в таблицу
+    return stats
+
+
+def plot_density(x, y, label, color=None):
+    """Кривая плотности (прореженная только для отрисовки) + её параметры."""
+    y = np.asarray(y, dtype=np.float64)
+    plt.plot(*dec(x, y), label=label, color=color)
+    return add_density_stats(y, label)
+
+
 def choose_save_dir():
     """Корневая папка для PNG/TXT: PERST_SAVE_DIR из окружения или диалог (Tkinter)."""
     env_dir = os.environ.get("PERST_SAVE_DIR")
@@ -535,10 +643,10 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     new_y1, new_x1 = naklon(0, -1, result_zel_1, time)
 
     # ---------- ИК диагност ----------
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ИК диагност")
-    plt.plot(*dec(new_x, 1.8e14 * (new_y - new_y[0]) / wavelength_ik),
-             label='ИК диагност', color='red')
+    plot_density(new_x, 1.8e14 * (new_y - new_y[0]) / wavelength_ik,
+                 'ИК диагност', color='red')
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2"); plt.legend()
     saver.finish(fig, "01_linear_density_ik_diagnost.png")
@@ -555,10 +663,10 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     saver.finish(fig, "02_spectrum_ik_diagnost.png")
 
     # ---------- ЗЕЛ диагност ----------
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ЗЕЛ диагност")
-    plt.plot(*dec(new_x1, 1.8e14 * (new_y1 - new_y1[0]) / wavelength_zel),
-             label='ЗЕЛ диагност', color='green')
+    plot_density(new_x1, 1.8e14 * (new_y1 - new_y1[0]) / wavelength_zel,
+                 'ЗЕЛ диагност', color='green')
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2"); plt.legend()
     saver.finish(fig, "03_linear_density_zel_diagnost.png")
@@ -578,12 +686,12 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     new_y_2, new_x_2 = naklon(0, -1, result_ik_2, time)
     new_y3, new_x3    = naklon(0, -1, result_zel_2, time)
 
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ИК короткий")
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2")
-    plt.plot(*dec(new_x_2, 1.8e14 * (new_y_2 - new_y_2[0]) / wavelength_ik),
-             label='ИК короткий', color='red')
+    plot_density(new_x_2, 1.8e14 * (new_y_2 - new_y_2[0]) / wavelength_ik,
+                 'ИК короткий', color='red')
     plt.legend()
     saver.finish(fig, "05_linear_density_ik_short.png")
 
@@ -599,12 +707,12 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     saver.finish(fig, "06_spectrum_ik_short.png")
 
     # ---------- ЗЕЛ короткий ----------
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ЗЕЛ короткий")
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2")
-    plt.plot(*dec(new_x3, 1.8e14 * (new_y3 - new_y3[0]) / wavelength_zel),
-             label='ЗЕЛ короткий', color='green')
+    plot_density(new_x3, 1.8e14 * (new_y3 - new_y3[0]) / wavelength_zel,
+                 'ЗЕЛ короткий', color='green')
     plt.legend()
     saver.finish(fig, "07_linear_density_zel_short.png")
 
@@ -626,19 +734,19 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     new_y1, new_x1 = naklon(0, -1, density_ik,  time)
     new_y2, new_x2 = naklon(0, -1, density_zel, time)
 
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ЗЕЛ, как разность двух каналов")
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2")
-    plt.plot(*dec(new_x2, new_y2 - new_y2[0]), label='ЗЕЛ как разность', color='green')
+    plot_density(new_x2, new_y2 - new_y2[0], 'ЗЕЛ как разность', color='green')
     plt.legend()
     saver.finish(fig, "09_linear_density_zel_diff.png")
 
-    fig = plt.figure()
+    fig = plt.figure(figsize=(12, 6))
     plt.title("Линейная плотность плазмы для ИК, как разность двух каналов")
     plt.xlabel('Время, с'); plt.grid()
     plt.ylabel("Электронная плоность плазмы, м^-2")
-    plt.plot(*dec(new_x1, new_y1 - new_y1[0]), label='ИК как разность', color='red')
+    plot_density(new_x1, new_y1 - new_y1[0], 'ИК как разность', color='red')
     plt.legend()
     saver.finish(fig, "10_linear_density_ik_diff.png")
 
@@ -660,7 +768,7 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     new_y, new_x = naklon(0, -1, density, time)
 
     fig = plt.figure(figsize=(12, 6))
-    plt.plot(*dec(new_x, new_y - new_y[0]), label='Плотность итоговая', color='black')
+    plot_density(new_x, new_y - new_y[0], 'Плотность итоговая', color='black')
     plt.grid()
     plt.title('Плотность от разницы двух каналов')
     plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
@@ -676,8 +784,8 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     new_y_2, new_x_2 = naklon(0, -1, density_2, time)
 
     fig = plt.figure(figsize=(12, 6))
-    plt.plot(*dec(new_x_1, new_y_1 - new_y_1[0]),
-             label='Плотность ЗЕЛ+ИК диагност', color='black')
+    plot_density(new_x_1, new_y_1 - new_y_1[0],
+                 'Плотность ЗЕЛ+ИК диагност', color='black')
     plt.grid()
     plt.title('Плотность ЗЕЛ+ИК диагност')
     plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
@@ -697,8 +805,8 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     saver.finish(fig, "14_spectrum_zel_ik_diagnost.png")
 
     fig = plt.figure(figsize=(12, 6))
-    plt.plot(*dec(new_x_2, new_y_2 - new_y_2[0]),
-             label='Плотность ЗЕЛ+ИК короткий', color='brown')
+    plot_density(new_x_2, new_y_2 - new_y_2[0],
+                 'Плотность ЗЕЛ+ИК короткий', color='brown')
     plt.grid()
     plt.title('Плотность ЗЕЛ+ИК короткий')
     plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
@@ -706,13 +814,16 @@ def make_plots(saver, time, result_ik_1, result_ik_2, result_zel_1, result_zel_2
     saver.finish(fig, "15_density_zel_ik_short.png")
 
     fig = plt.figure(figsize=(12, 6))
-    plt.plot(*dec(new_x, new_y - new_y[0]),
-             label='Разность плотностей двух каналов', color='brown')
+    plot_density(new_x, new_y - new_y[0],
+                 'Разность плотностей двух каналов', color='brown')
     plt.grid()
     plt.title('Разность плотностей двух каналов')
     plt.xlabel('Время,с'); plt.ylabel('Электронная плоность плазмы, м^-2')
     plt.legend()
     saver.finish(fig, "16_density_diff_two_channels.png")
+
+    # Таблица параметров всех плотностей набора — для сравнения наборов.
+    saver.write_density_stats(sample_rait, len(time))
 
 
 def plot_specan(saver, suffix, csv_path):
@@ -739,13 +850,24 @@ def plot_specan(saver, suffix, csv_path):
 # --------------------------------------------------------------------------
 def process_dataset(suffix, channels, npy_dir, specan_csv, out_dir, merge_mode):
     """Полный цикл по набору: .npy -> 4 канала -> графики -> папка результатов."""
+    global sample_rait
+    sample_rait = DEFAULT_SAMPLE_RATE        # пока не определили по оси времени
     t0 = perf_counter()
 
-    npy = {}
-    for channel in CHANNELS:
+    # .npy из CSV по четырём каналам — параллельно: каналы независимы, а слив
+    # упирается в чтение CSV (I/O), поэтому потоки дают заметный выигрыш.
+    def merge_channel(channel):
         sources = channels[channel]
         npy_path = sources.get("npy") or (npy_dir / f"C{channel}{suffix}.npy")
-        npy[channel] = ensure_npy(sources.get("csv"), npy_path, merge_mode)
+        started = perf_counter()
+        path = ensure_npy(sources.get("csv"), npy_path, merge_mode)
+        print(f"  .npy: C{channel} готов за {perf_counter() - started:.1f} с")
+        return channel, path
+
+    workers = max(1, min(MAX_WORKERS, len(CHANNELS)))
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="merge") as pool:
+        npy = dict(pool.map(merge_channel, CHANNELS))
 
     time = load_column(npy[2], 0)         # ось времени
     c1_ik = load_column(npy[3], 1)        # диагност ИК
@@ -753,6 +875,22 @@ def process_dataset(suffix, channels, npy_dir, specan_csv, out_dir, merge_mode):
     c1_zel = load_column(npy[1], 1)       # диагност ЗЕЛ
     c2_zel = load_column(npy[2], 1)       # кор ЗЕЛ
     print(f"  отсчётов в канале: {len(time)}")
+
+    # Частота дискретизации — из оси времени осциллографа (первый столбец CSV).
+    rate = detect_sample_rate(time)
+    if rate is None:
+        print(f"  sample_rait: {sample_rait:.6g} Гц — ось времени не дала шаг, "
+              f"оставляю значение по умолчанию")
+    else:
+        sample_rait = rate
+        print(f"  sample_rait: {sample_rait:.6g} Гц (по оси времени)")
+        if sample_rait < 2.0 * max(highcut, highcut_2):
+            raise ValueError(
+                f"Частота дискретизации {sample_rait:.6g} Гц ниже Найквиста для "
+                f"полос {lowcut / 1e6:.4g}–{highcut / 1e6:.4g} и "
+                f"{lowcut_2 / 1e6:.4g}–{highcut_2 / 1e6:.4g} МГц — "
+                f"проверьте, что ось времени в CSV в секундах"
+            )
 
     signal_zel_1 = Signal(data=c1_zel, time=time, generator_freq=generator_freq_2)  # диагност ЗЕЛ
     signal_zel_2 = Signal(data=c2_zel, time=time, generator_freq=generator_freq_2)  # кор ЗЕЛ
@@ -811,7 +949,8 @@ def main():
     t_start = perf_counter()
 
     data_dir = Path(os.environ.get("PERST_DATA_DIR", DEFAULT_DATA_DIR)).expanduser()
-    npy_dir = Path(os.environ.get("PERST_NPY_DIR", DEFAULT_NPY_DIR)).expanduser()
+    # По умолчанию кэш лежит там же, где CSV: PERST_NPY_DIR переопределяет.
+    npy_dir = Path(os.environ.get("PERST_NPY_DIR") or data_dir).expanduser()
     if not data_dir.is_dir():
         raise SystemExit(f"Папка с данными не найдена: {data_dir}")
 
